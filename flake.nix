@@ -63,6 +63,7 @@
       buildSystem ? pkgs.stdenv.buildPlatform.system,
       extraContent ? extra-content,
       imagesPackage ? images.packages.${buildSystem}.default,
+      imageOriginals ? images.lib.originals,
       pdfsPackage ? pdfs.packages.${buildSystem}.default,
       ankiDecksPackage ? anki-decks.packages.${buildSystem}.default,
       katexParts ?
@@ -73,6 +74,7 @@
       buildPkgs = pkgs.buildPackages or pkgs;
       buildHugo = scripts.lib.createShellScript buildPkgs "hugo" ./docker/hugo/build.sh;
       websiteBuilder = scripts.lib.createShellScript buildPkgs "all" ./build/all.sh;
+      imageLinker = scripts.lib.createShellScript buildPkgs "link-images" ./build/link-images.sh;
     in
       pkgs.stdenvNoCC.mkDerivation {
         pname = "patrickstevens.co.uk";
@@ -82,12 +84,14 @@
 
         nativeBuildInputs = [
           buildPkgs.bash
+          buildPkgs.diffutils
           buildPkgs.hugo
           buildPkgs.html-tidy
         ];
 
         buildPhase = ''
           ${websiteBuilder}/run.sh "${pdfsPackage}" "${imagesPackage}" "${ankiDecksPackage}" "${buildHugo}" "${katexParts}" "${extraContent}"
+          ${imageLinker}/run.sh output "${imageOriginals}"
         '';
 
         checkPhase = ''
