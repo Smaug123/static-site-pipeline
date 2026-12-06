@@ -84,7 +84,7 @@ Some scenarios inspired by Deadlock Empire are [concretely tested](https://githu
 Here's [a C# example which requires the passage of time](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/JoinTimeoutIgnored.cs) to find; here's [a classic lost-update bug](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/LostUpdate.cs).
 
 The seeds I quote below are for WoofWare.PawPrint version 0.11.519, running with `KernelConfig.Default` (in particular, with an empty environment: the harness at the end of this post copies your environment variables into the guest, so you'll need to undo that to reproduce these seeds) except where I say otherwise.
-A seed only means anything for a specific compiled program (including the exact versions of FSharp.Core and the .NET runtime, which are part of the guest), so if you want to reproduce them, you need to build the same program as I did.
+A seed only means anything in the context of a specific compiled program (including the exact versions of FSharp.Core and the .NET runtime, which are part of the guest), so if you want to reproduce them, you need to build the same program as I did.
 I used SDK 10.0.403, pinned with a `global.json`:
 
 ```json
@@ -115,6 +115,8 @@ and a project file which pins everything that ends up in the guest, published wi
   </ItemGroup>
 </Project>
 ```
+
+Note that the fastest way to sweep for seeds with particular properties is to use [`Program.runToFirstFork`](https://github.com/WoofWare/WoofWare.PawPrint/blob/f6d89c4b66025ddaa096669b8abbf9f7d9557422/WoofWare.PawPrint/Program.fs#L501) to reuse the prefix of execution before there are any scheduling decisions to make; that's how I got these seeds.
 
 ### Deadlock detection
 
