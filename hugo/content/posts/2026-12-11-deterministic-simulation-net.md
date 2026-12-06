@@ -271,6 +271,36 @@ But there are actually three possible outcomes:
 PawPrint's default simulated machine has only one CPU, so for this one I used `{ KernelConfig.Default with ProcessorCount = 4 }`.
 With that configuration, thread-scheduler seed 1 exits with code 0, seed 2 exits with code 1, and seed 143 raises a "Guest deadlocked" error indicating the `clientTask.Wait ()` line.
 
+### `printfn` is not thread-safe
+
+```fsharp
+[<EntryPoint>]
+let main _ =
+    [ 1..2 ]
+    |> List.map (fun i -> async { printfn "Worker %d finished" i })
+    |> Async.Parallel
+    |> Async.RunSynchronously
+    |> ignore
+
+    0
+```
+
+On my machine, CoreCLR garbled the output in 137 out of 300 runs, most commonly like this:
+
+```
+Worker Worker 1 finished2 finished
+
+```
+
+With the `{ KernelConfig.Default with ProcessorCount = 4 }` configuration, PawPrint with thread-scheduler seed 1 produces:
+
+```
+Worker Worker 1 finished
+2 finished
+```
+
+while seed 3 produces the intended output.
+
 ### Cyclic module initialisation
 
 This is a fun and extremely spooky thing Claude suggested would be an interesting test case for PawPrint, and it arises from how the F# compiler represents modules and static `let`-bindings on classes.
