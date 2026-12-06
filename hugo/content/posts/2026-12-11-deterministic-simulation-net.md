@@ -83,9 +83,42 @@ It's a little game which has you playing the role of the thread scheduler trying
 Some scenarios inspired by Deadlock Empire are [concretely tested](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/TestConcurrencyBugs.fs#L359) in PawPrint's tests, to prove that PawPrint can find the bug.
 Here's [a C# example which requires the passage of time](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/JoinTimeoutIgnored.cs) to find; here's [a classic lost-update bug](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/LostUpdate.cs).
 
+The seeds I quote below are for WoofWare.PawPrint version 0.11.519, running with `KernelConfig.Default` (in particular, with an empty environment: the harness at the end of this post copies your environment variables into the guest, so you'll need to undo that to reproduce these seeds) except where I say otherwise.
+A seed only means anything for a specific compiled program (including the exact versions of FSharp.Core and the .NET runtime, which are part of the guest), so if you want to reproduce them, you need to build the same program as I did.
+I used SDK 10.0.403, pinned with a `global.json`:
+
+```json
+{
+  "sdk": {
+    "version": "10.0.403",
+    "rollForward": "disable"
+  }
+}
+```
+
+and a project file which pins everything that ends up in the guest, published with `dotnet publish --configuration Release --runtime linux-x64 --self-contained`:
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" Version="10.1.403" />
+  </ItemGroup>
+</Project>
+```
+
 ### Deadlock detection
 
-[`MailboxProcessor`](https://fsharp.github.io/fsharp-core-docs/reference/fsharp-control-fsharpmailboxprocessor-1.html) is a lightweight implementation of the [actor model](https://en.wikipedia.org/wiki/Actor_model) in FSharp.Core, but it's got one particular sharp edge: if a mailbox body throws, and nothing is hooked up to the mailbox's `Error` channel, then the mailbox silently goes dead.
+[`MailboxProcessor`](https://fsharp.github.io/fsharp-core-docs/reference/fsharp-control-fsharpmailboxprocessor-1.html) is a lightweight implementation of the [actor model](https://en.wikipedia.org/wiki/Actor_model) in FSharp.Core, but it's got one particular sharp edge: if a mailbox body throws, then the mailbox dies, and you only learn about this if you've hooked something up to the mailbox's `Error` channel.
 
 Here's a program which deterministically hangs on CoreCLR.
 
@@ -125,8 +158,8 @@ If you run it with PawPrint, instead of hanging, it reports "Guest deadlocked du
 ```
 Guest deadlocked during execution. Stuck: thread 0 (BlockedOnWaitHandle (WaitHandleId 4, None,
   Alertable)) in System.Private.CoreLib.WaitHandle.WaitOneCore at IL offset 8, called 4 frames out from
-  FSharp.Core.ResultCell`1.TryWaitForResultSynchronously at IL offset 55 (/nix/var/nix/builds/nix-25685-107
-  2871700/dotnet-11.0.100-rc.3.26522.148/src/fsharp/src/FSharp.Core/async.fs:1080); thread 2
+  FSharp.Core.ResultCell`1.TryWaitForResultSynchronously at IL offset 55
+  (F:\1\s\src\fsharp\src\FSharp.Core\async.fs:1063); thread 2
   (BlockedOnWaitHandle (WaitHandleId 2, None, Alertable)) in System.Private.CoreLib.WaitHandle.WaitOneCore
   at IL offset 8
 ```
@@ -140,14 +173,173 @@ At work we have a joke that [Jenkins](https://www.jenkins.io/) is an adversarial
 Here's a flaky test:
 
 ```fsharp
+open System.Threading
 
+[<EntryPoint>]
+let main _ =
+    let total = ref 0
+
+    let agent =
+        MailboxProcessor.Start (fun inbox ->
+            let rec loop () =
+                async {
+                    let! n = inbox.Receive ()
+                    total.Value <- total.Value + n
+                    return! loop ()
+                }
+
+            loop ()
+        )
+
+    agent.Post 1
+    agent.Post 2
+
+    // Give the agent time to process the messages.
+    Thread.Sleep 100
+
+    if total.Value = 3 then 0 else 1
 ```
 
-At thread-scheduler seed XXXX (with WoofWare.PawPrint version 0.11.519), ...
+On my machine, CoreCLR returned `0` 50 times in a row.
+
+Under PawPrint's default configuration (where the virtual clock only advances when instructions are executed, plus skipping forward to the next timer when every thread is blocked), it also passed 200 seeds.
+But you can tell PawPrint to jitter the clock, jumping forward onto outstanding deadlines at random:
+
+```fsharp
+{ KernelConfig.Default with
+    ClockJitter = ClockJitterStrategy.EagerDeadlines (seed = 17UL, probability = 0.0001, maxOvershootTicks = 0L)
+}
+```
+
+With that jitter, and at thread-scheduler seed 3 (`PctSeed = Some 3UL`), the program now exits with code 1, because the clock jumped to or past the `Thread.Sleep 100` deadline before the mailbox had finished processing the messages.
+This failure is deterministic and repeatable!
+(By contrast, with the same jitter but at thread-scheduler seed 1, the program exits with code 0; and at thread-scheduler seed 3 with no jitter, it also exits with code 0.)
 
 ### `Async.AwaitTask` cancellation
 
+`Async.AwaitTask` has a surprising property: once it has started waiting for the task, it ignores the cancellation of the `async` it's running in.
+It [checks the cancellation token once](https://github.com/dotnet/fsharp/blob/2cb9ee0a5d63b52ad7bfbd9364b90b991a26fd72/src/FSharp.Core/async.fs#L2213-L2221), when it starts, and then just attaches a continuation to the task.
+
+That means cancelling the `async` doesn't do anything until the underlying task completes.
+
+Here's a program which is supposed to shut down cleanly:
+
+```fsharp
+open System.Threading
+open System.Threading.Tasks
+
+[<EntryPoint>]
+let main _ =
+    use shutdown = new CancellationTokenSource ()
+    let reply = TaskCompletionSource<int> ()
+
+    // The "server" answers the request, unless it has already been told to shut down.
+    let server =
+        Task.Run (fun () ->
+            if not shutdown.IsCancellationRequested then
+                reply.TrySetResult 42 |> ignore
+        )
+
+    let client = async { return! Async.AwaitTask reply.Task }
+
+    let clientTask = Async.StartAsTask (client, cancellationToken = shutdown.Token)
+
+    // Shut everything down. Surely either the client has an answer,
+    // or it gets cancelled in response!
+    shutdown.Cancel ()
+
+    let exitCode =
+        try
+            clientTask.Wait ()
+            0
+        with _ ->
+            1
+
+    server.Wait ()
+    exitCode
+```
+
+On my machine, CoreCLR exited with code 1 (the client was cancelled) 40 times out of 40.
+But there are actually three possible outcomes:
+
+* The client hasn't yet started waiting when the shutdown happens. Then the initial "am I cancelled?" check in the client's `AwaitTask` fires, and the program exits with code 1.
+* The client starts waiting and the server decides to reply, then the shutdown happens. Then the client gets an answer and the program exits with code 0.
+* The client starts waiting, then the shutdown happens, then the server checks the shutdown and decides not to reply. Then the client is never cancelled, and the program hangs forever.
+
+PawPrint's default simulated machine has only one CPU, so for this one I used `{ KernelConfig.Default with ProcessorCount = 4 }`.
+With that configuration, thread-scheduler seed 1 exits with code 0, seed 2 exits with code 1, and seed 143 raises a "Guest deadlocked" error indicating the `clientTask.Wait ()` line.
+
 ### Cyclic module initialisation
+
+This is a fun and extremely spooky thing Claude suggested would be an interesting test case for PawPrint, and it arises from how the F# compiler represents modules and static `let`-bindings on classes.
+
+Here's a library called `Lib`, consisting of a single file `Modules.fs`:
+
+```fsharp
+namespace Lib
+
+type Config () =
+    static let myField : string = "hello"
+    static member MyProperty = myField
+
+module Messages =
+    let welcomeProperty : string = Config.MyProperty + ", world"
+```
+
+And here's a program which uses it from two threads (it's a separate project with a `ProjectReference` to `Lib`; both projects are pinned as above, except that `Lib` has no `OutputType`):
+
+```fsharp
+open System.Threading
+open Lib
+
+[<EntryPoint>]
+let main _ =
+    let t1 = Thread (fun () -> stdout.WriteLine ("greeting: " + Config.MyProperty))
+    let t2 = Thread (fun () -> stdout.WriteLine ("welcome: " + Messages.welcomeProperty))
+    t1.Start ()
+    t2.Start ()
+    t1.Join ()
+    t2.Join ()
+    0
+```
+
+About one run in ten on CoreCLR, this crashes:
+
+```
+Unhandled exception. System.InvalidOperationException: The static initialization of a file or type resulted in static data being accessed recursively before it was fully initialized.
+```
+
+Even though nothing is recursive!
+
+What's happening here is:
+
+* The F# compiler renders the `static let` in `Config` as a static field, which gets initialised not by `Config`'s static constructor as you might expect, but by the static constructor of a special `<StartupCode$Lib>.$Modules` class.
+* `Messages.welcomeProperty` is a static property on the `Messages` class, but again it is not initialised by `Messages` but by `<StartupCode$Lib>.$Modules`; `Messages.welcomeProperty` simply reads its value out of `$Modules` whenever you access it.
+
+Therefore:
+* The static constructor of the `$Modules` class stores a value (which `Messages.welcomeProperty` is a thin getter for) which can only be computed by reading `Config.MyProperty` and hence by reading `Config.myField`, so it must run the static constructor of `Config` to gain access to that static field.
+* The static constructor of `Config` accesses `$Modules` (invoking it to populate `Config.myField`), which means it must run the `$Modules` static constructor.
+
+This is a cyclic dependency, which is why the exception message says "accessed recursively".
+If one thread starts initialising `Config` while another thread is initialising `$Modules`, then `Config` must wait for `$Modules` (so that `Config.myField`'s value can be computed and then placed in `myField`), but `$Modules` must wait for `Config` (so that the field corresponding to the contents of `Messages.welcomeProperty` can initialise, accessing `Config.MyProperty` which touches the static `Config.myField`).
+
+[ECMA-335](https://ecma-international.org/publications-and-standards/standards/ecma-335/) (section II.10.5.3.3) requires the runtime not to deadlock on this cyclic dependency.
+Instead, one thread proceeds and sees the type in a partially-initialised state.
+The F# compiler inserted guards to turn this immediately into a crash.
+
+PawPrint finds this crash at thread-scheduler seed 276 (while at seed 1, the guest runs successfully):
+
+```
+welcome: hello, world
+crit: Program[0]
+      Unhandled exception in guest: System.InvalidOperationException: The static initialization of a file or type resulted in static data being accessed recursively before it was fully initialized.
+         at FSharp.Core.IntrinsicFunctions.FailStaticInit at IL offset 25
+         at Lib.Config.get_MyProperty at IL offset 10
+         at App.t1@6.Invoke at IL offset 10
+         at System.Private.CoreLib.StartHelper.RunWorker at IL offset 31
+         at System.Private.CoreLib.StartHelper.Run at IL offset 40
+         at System.Private.CoreLib.Thread.StartCallback at IL offset 13
+```
 
 ## Nondeterminism which is controlled
 
