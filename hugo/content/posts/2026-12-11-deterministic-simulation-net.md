@@ -76,18 +76,78 @@ I know of no standard .NET test runners which PawPrint can yet execute out of th
 For example, NUnit refuses to run single-file applications (which PawPrint currently models).
 Theoretically TUnit might work, but they don't support tests which are static members on a class, which is idiomatically how I would write tests in F#, so I haven't tried it.
 
-## Example
+## Examples
 
 By the way, if you haven't played [Deadlock Empire](https://deadlockempire.github.io/), you should!
 It's a little game which has you playing the role of the thread scheduler trying to break small buggy programs.
 Some scenarios inspired by Deadlock Empire are [concretely tested](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/TestConcurrencyBugs.fs#L359) in PawPrint's tests, to prove that PawPrint can find the bug.
 Here's [a C# example which requires the passage of time](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/JoinTimeoutIgnored.cs) to find; here's [a classic lost-update bug](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/LostUpdate.cs).
 
-TODO: examples: an Async one, a MailboxProcessor one perhaps? we wrote SafeMailbox at GR for a reason - what was that problem, and can we demo it?
+### Deadlock detection
+
+[`MailboxProcessor`](https://fsharp.github.io/fsharp-core-docs/reference/fsharp-control-fsharpmailboxprocessor-1.html) is a lightweight implementation of the [actor model](https://en.wikipedia.org/wiki/Actor_model) in FSharp.Core, but it's got one particular sharp edge: if a mailbox body throws, and nothing is hooked up to the mailbox's `Error` channel, then the mailbox silently goes dead.
+
+Here's a program which deterministically hangs on CoreCLR.
+
+```fsharp
+type Message =
+    | Add of int
+    | Get of AsyncReplyChannel<int>
+
+[<EntryPoint>]
+let main _ =
+    let agent =
+        MailboxProcessor.Start (fun inbox ->
+            let rec loop total =
+                async {
+                    match! inbox.Receive () with
+                    | Add n ->
+                        if n < 0 then
+                            failwith "negative numbers not supported"
+                        return! loop (total + n)
+                    | Get reply ->
+                        reply.Reply total
+                        return! loop total
+                }
+
+            loop 0
+        )
+
+    agent.Post (Add 1)
+    agent.Post (Add -1)
+    agent.Post (Add 2)
+    printfn "Total: %d" (agent.PostAndReply Get)
+    0
+```
+
+If you run it with PawPrint, instead of hanging, it reports "Guest deadlocked during execution":
+
+```
+Guest deadlocked during execution. Stuck: thread 0 (BlockedOnWaitHandle (WaitHandleId 4, None,
+  Alertable)) in System.Private.CoreLib.WaitHandle.WaitOneCore at IL offset 8, called 4 frames out from
+  FSharp.Core.ResultCell`1.TryWaitForResultSynchronously at IL offset 55 (/nix/var/nix/builds/nix-25685-107
+  2871700/dotnet-11.0.100-rc.3.26522.148/src/fsharp/src/FSharp.Core/async.fs:1080); thread 2
+  (BlockedOnWaitHandle (WaitHandleId 2, None, Alertable)) in System.Private.CoreLib.WaitHandle.WaitOneCore
+  at IL offset 8
+```
+
+### Time as a synchronisation primitive
+
+[Time is not a synchronisation primitive](https://xeiaso.net/blog/nosleep/)!
+It's almost never correct to wait for some time to pass in the hope that this has caused some other part of the system to enter some state.
+At work we have a joke that [Jenkins](https://www.jenkins.io/) is an adversarial thread scheduler, because tests fail much more frequently in CI vs locally if they're trying to take dependencies on the passage of time happening in specific coordinated ways across the program.
+
+Here's a flaky test:
 
 ```fsharp
 
 ```
+
+At thread-scheduler seed XXXX (with WoofWare.PawPrint version 0.11.519), ...
+
+### `Async.AwaitTask` cancellation
+
+### Cyclic module initialisation
 
 ## Nondeterminism which is controlled
 
