@@ -10,212 +10,25 @@ summary: "WoofWare.PawPrint is a fully deterministic .NET runtime which you can 
 
 *Day 11 of the [F# Advent Calendar](https://sergeytihon.com/2026/10/25/f-advent-calendar-in-english-2026/). The theme tune for this post is [Piano Phase by Steve Reich](https://www.youtube.com/watch?v=wNVzDGnkbDI).*
 
-I've now got a [deterministic POSIX kernel](https://github.com/Smaug123/WoofWare.PosixKernel/), on which is built a [deterministic .NET runtime](https://github.com/WoofWare/WoofWare.PawPrint/).
-Feel free to use it, although since it's currently mostly LLM-generated, it doesn't yet meet my standards for API shape or documentation; see the section on "The use of LLMs" below.
-
-## Why
+WoofWare.PawPrint is a .NET runtime, written in F#, in which every source of nondeterminism (time, thread scheduling, the filesystem, randomness, the network, etc) is controlled.
+It takes an unmodified .NET program (unlike [Coyote](https://microsoft.github.io/coyote/)), and executes it deterministically; its seeds are replayable, so you can automatically find particular behaviours/bugs and step through your program's execution to replay them.
 
 At work, my team's main product had a couple of flaky tests which I couldn't be bothered to diagnose.
-Obviously the right answer was therefore to write a .NET runtime instead, in F#, which would allow me to perform [deterministic simulation testing](https://antithesis.com/docs/resources/deterministic_simulation_testing/) by controlling all sources of nondeterminism.
+Obviously the right answer was therefore to write a .NET runtime instead, which would allow me to perform [deterministic simulation testing](https://antithesis.com/docs/resources/deterministic_simulation_testing/).
 
 And after a year and a half of work, it diagnosed three real-life flaky tests in an extremely nontrivial system, in about five minutes!
 The result in each case was a complete replayable execution history in which the test succeeded, and another history in which the test failed, such that one could examine exactly why the program was behaving differently.
 (One case actually exposed that the system under test was incompletely specified.
 We were asserting a specific behaviour, but in fact two different behaviours were consistent with the overall intended design, and the system only accidentally made a choice between those behaviours via an unintended dependency on the passage of time.)
 
-## Overall design
+It runs real programs: I've tested it against an ASP.NET server and client over a simulated network, System.Text.Json, Moq, Fantomas.
+It's quite slow (but that matters less when it's deterministic), somewhat incomplete, and its API is currently quite Claude-shaped, so don't get too attached to it because I'm probably going to rearchitect it before releasing v1.0.
 
-*This section is a recap from [the announcement in June]({{< ref "2026-06-04-announcing-woofware-pawprint" >}}), when the project was much less complete.*
-
-Design goals are correctness, replayability, and being a foundation on which to build further tools.
-Explicit non-goals include speed, which is good because PawPrint is very slow (around 15s for a basic `printfn "%A" 3`, although that is an extremely complex program; simpler programs are faster, and also sweeping across N seeds to find specific behaviours of a program is much faster than running PawPrint N times, because PawPrint can reuse a bunch of work).
-
-PawPrint is built to enable time-travel debugging and perfect control over history.
-To that end, it maintains an extremely rich internal model of the IL machine.
-Everything is provenance-tracked; every pointer [knows what object/field/method/whatever it's pointing to](https://github.com/WoofWare/WoofWare.PawPrint/blob/11f0fe7cc39dda210038b4b13b5002fb59c61fed/WoofWare.PawPrint/NativeIntSource.fs#L340), and [every pointer into raw bytes knows](https://github.com/WoofWare/WoofWare.PawPrint/blob/11f0fe7cc39dda210038b4b13b5002fb59c61fed/WoofWare.PawPrint/ManagedPointerSource.fs#L595) whether it's e.g. "a projection of object Foo into raw bytes" vs "just a bunch of bytes the user gave me".
-All [arithmetic results know](https://github.com/WoofWare/WoofWare.PawPrint/blob/11f0fe7cc39dda210038b4b13b5002fb59c61fed/WoofWare.PawPrint/CliNumericType.fs#L73) whether they are "a sum of raw integers" or "a difference of pointers within the same array" or whatever.
-
-The internal data structures are almost entirely [persistent](https://en.wikipedia.org/wiki/Persistent_data_structure).
-.NET's poor support for persistent data structures is one of the main reasons PawPrint is very slow - so much allocation! - but the decision to ban mutation made a whole load of problems simply go away.
-For example, the performance optimisation "run the program [up to a certain point](https://github.com/WoofWare/WoofWare.PawPrint/blob/a24d779ef419d2df546c2ce99cf4fce74404279b/WoofWare.PawPrint/Program.fs#L501), and then [explore schedules from there](https://github.com/WoofWare/WoofWare.PawPrint/blob/a24d779ef419d2df546c2ce99cf4fce74404279b/WoofWare.PawPrint/Program.fs#L570)" was trivial to implement, because program state can be trivially snapshotted.
-
-The project is built in layers:
-
-* WoofWare.PosixKernel is a standalone POSIX kernel.
-* We implement the .NET Platform Abstraction Layer (e.g. the runtime's `libSystem.Native`) as a collection of pass-throughs to a WoofWare.PosixKernel instance.
-* The managed code in the [BCL](https://en.wikipedia.org/wiki/Standard_Libraries_(CLI)#Base_Class_Library) calls into `libSystem.Native` from managed IL, and is generally emulated exactly as if it were library code (rather than being somehow baked into PawPrint), though there [are places](https://github.com/dotnet/runtime/blob/6d574553e558082e62acb45eec182efb57f44762/src/libraries/System.Private.CoreLib/src/System/Numerics/Vector.cs#L26) where we blur into what a rudimentary JIT might do, because the shipped IL won't execute correctly. (This was an early bug in PawPrint on the way to `Console.WriteLine`, where PawPrint went into an infinite recursion because that's what the IL said should happen! The BCL assumed a JIT would replace the looping implementation with a terminating one.)
-
-## What it can do
-
-It's been able to do the following for a while:
-
-* Multithreading, `Task.Run`, `Async.RunSynchronously`. This was the whole point of the project!
-* Low-level synchronisation primitives like [`Monitor`](https://github.com/WoofWare/WoofWare.PawPrint/blob/24c6fdb3c7d50a94cfed329a216b1fba89d13155/WoofWare.PawPrint.Test/sourcesPure/MonitorWaitReentrant.cs#L33).
-* IO with files and the console. Much of `System.IO` works, using the in-memory simulated kernel you get from WoofWare.PosixKernel.
-
-There's also a rudimentary [debugger](https://github.com/WoofWare/WoofWare.PawPrint/blob/7e04be0e0e6e4c9760a7c92f2d6d9e0aedcff4f3/WoofWare.PawPrint.App/Program.fs#L20) which you can use to perform time-travel debugging, though it's not published to NuGet.
-
-But the most interesting features are new since June!
-
-* Networking. Here's a simulated [ASP.NET client](https://github.com/WoofWare/WoofWare.PawPrint/blob/24c6fdb3c7d50a94cfed329a216b1fba89d13155/WoofWare.PawPrint.Test/sourcesAspNet/AspNetTwoProcessClient.cs) and [server](https://github.com/WoofWare/WoofWare.PawPrint/blob/24c6fdb3c7d50a94cfed329a216b1fba89d13155/WoofWare.PawPrint.Test/sourcesAspNet/AspNetTwoProcessServer.cs), [running as two processes on one simulated machine](https://github.com/WoofWare/WoofWare.PawPrint/blob/24c6fdb3c7d50a94cfed329a216b1fba89d13155/WoofWare.PawPrint.Test/TestAspNetTwoProcess.fs#L255). This is extremely slow at the moment, though it has improved a little: I believe that that integration test currently takes something like 5mins.
-* Dynamic code generation. FakeItEasy, Moq, NSubstitute all work except in increasingly contrived scenarios; the emitted IL just gets interpreted like any other IL.
-* Reflection. System.Text.Json and Newtonsoft.Json both work.
-* .NET 11's runtime async.
-
-Just to check, I ran [Fantomas](https://github.com/fsprojects/fantomas) under PawPrint.
-It was very slow (last time I ran it, it was ten minutes to check that a short four-line file was formatted), but it worked!
-
-## What it can't do
-
-If you go looking, you will certainly find there are parts of the standard library which bottom out in native code that I haven't yet implemented.
-You may even find that these cases are *common*; do let me know if you hit any, and I can prioritise them.
-I haven't yet designed a system which lets you work around the absence yourself, because all the options seem quite bad.
-In a similar vein, P/Invoke into user libraries isn't yet supported.
-
-I know of no standard .NET test runners which PawPrint can yet execute out of the box, so I expect you'll have to host PawPrint inside a unit test if you want `dotnet test` to work - you probably can't just point PawPrint at a test executable.
-For example, NUnit refuses to run single-file applications (which PawPrint currently models).
-Theoretically TUnit might work, but they don't support tests which are static members on a class, which is idiomatically how I would write tests in F#, so I haven't tried it.
+The system is composed of a [deterministic POSIX kernel](https://github.com/Smaug123/WoofWare.PosixKernel/) and the [deterministic .NET runtime](https://github.com/WoofWare/WoofWare.PawPrint/) built on top of it.
 
 ## Examples
 
-By the way, if you haven't played [Deadlock Empire](https://deadlockempire.github.io/), you should!
-It's a little game which has you playing the role of the thread scheduler trying to break small buggy programs.
-Some scenarios inspired by Deadlock Empire are [concretely tested](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/TestConcurrencyBugs.fs#L359) in PawPrint's tests, to prove that PawPrint can find the bug.
-Here's [a C# example which requires the passage of time](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/JoinTimeoutIgnored.cs) to find; here's [a classic lost-update bug](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/LostUpdate.cs).
-
-The seeds I quote below are for WoofWare.PawPrint version 0.11.519, running with `KernelConfig.Default` (in particular, with an empty environment: the harness at the end of this post copies your environment variables into the guest, so you'll need to undo that to reproduce these seeds) except where I say otherwise.
-A seed only means anything in the context of a specific compiled program (including the exact versions of FSharp.Core and the .NET runtime, which are part of the guest), so if you want to reproduce them, you need to build the same program as I did.
-I used SDK 10.0.403, pinned with a `global.json`:
-
-```json
-{
-  "sdk": {
-    "version": "10.0.403",
-    "rollForward": "disable"
-  }
-}
-```
-
-and a project file which pins everything that ends up in the guest, published with `dotnet publish --configuration Release --runtime linux-x64 --self-contained`:
-
-```xml
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
-    <PlatformTarget>AnyCPU</PlatformTarget>
-    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
-    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
-  </PropertyGroup>
-  <ItemGroup>
-    <Compile Include="Program.fs" />
-  </ItemGroup>
-  <ItemGroup>
-    <PackageReference Include="FSharp.Core" Version="10.1.403" />
-  </ItemGroup>
-</Project>
-```
-
-Note that the fastest way to sweep for seeds with particular properties is to use [`Program.runToFirstFork`](https://github.com/WoofWare/WoofWare.PawPrint/blob/f6d89c4b66025ddaa096669b8abbf9f7d9557422/WoofWare.PawPrint/Program.fs#L501) to reuse the prefix of execution before there are any scheduling decisions to make; that's how I got these seeds.
-
-### Deadlock detection
-
-[`MailboxProcessor`](https://fsharp.github.io/fsharp-core-docs/reference/fsharp-control-fsharpmailboxprocessor-1.html) is a lightweight implementation of the [actor model](https://en.wikipedia.org/wiki/Actor_model) in FSharp.Core, but it's got one particular sharp edge: if a mailbox body throws, then the mailbox dies, and you only learn about this if you've hooked something up to the mailbox's `Error` channel.
-
-Here's a program which deterministically hangs on CoreCLR.
-
-```fsharp
-type Message =
-    | Add of int
-    | Get of AsyncReplyChannel<int>
-
-[<EntryPoint>]
-let main _ =
-    let agent =
-        MailboxProcessor.Start (fun inbox ->
-            let rec loop total =
-                async {
-                    match! inbox.Receive () with
-                    | Add n ->
-                        if n < 0 then
-                            failwith "negative numbers not supported"
-                        return! loop (total + n)
-                    | Get reply ->
-                        reply.Reply total
-                        return! loop total
-                }
-
-            loop 0
-        )
-
-    agent.Post (Add 1)
-    agent.Post (Add -1)
-    agent.Post (Add 2)
-    printfn "Total: %d" (agent.PostAndReply Get)
-    0
-```
-
-If you run it with PawPrint, instead of hanging, it reports "Guest deadlocked during execution":
-
-```
-Guest deadlocked during execution. Stuck: thread 0 (BlockedOnWaitHandle (WaitHandleId 4, None,
-  Alertable)) in System.Private.CoreLib.WaitHandle.WaitOneCore at IL offset 8, called 4 frames out from
-  FSharp.Core.ResultCell`1.TryWaitForResultSynchronously at IL offset 55
-  (F:\1\s\src\fsharp\src\FSharp.Core\async.fs:1063); thread 2
-  (BlockedOnWaitHandle (WaitHandleId 2, None, Alertable)) in System.Private.CoreLib.WaitHandle.WaitOneCore
-  at IL offset 8
-```
-
-### Time as a synchronisation primitive
-
-[Time is not a synchronisation primitive](https://xeiaso.net/blog/nosleep/)!
-It's almost never correct to wait for some time to pass in the hope that this has caused some other part of the system to enter some state.
-At work we have a joke that [Jenkins](https://www.jenkins.io/) is an adversarial thread scheduler, because tests fail much more frequently in CI vs locally if they're trying to take dependencies on the passage of time happening in specific coordinated ways across the program.
-
-Here's a flaky test:
-
-```fsharp
-open System.Threading
-
-[<EntryPoint>]
-let main _ =
-    let total = ref 0
-
-    let agent =
-        MailboxProcessor.Start (fun inbox ->
-            let rec loop () =
-                async {
-                    let! n = inbox.Receive ()
-                    total.Value <- total.Value + n
-                    return! loop ()
-                }
-
-            loop ()
-        )
-
-    agent.Post 1
-    agent.Post 2
-
-    // Give the agent time to process the messages.
-    Thread.Sleep 100
-
-    if total.Value = 3 then 0 else 1
-```
-
-On my machine, CoreCLR returned `0` 50 times in a row.
-
-Under PawPrint's default configuration (where the virtual clock only advances when instructions are executed, plus skipping forward to the next timer when every thread is blocked), it also passed 200 seeds.
-But you can tell PawPrint to jitter the clock, jumping forward onto outstanding deadlines at random:
-
-```fsharp
-{ KernelConfig.Default with
-    ClockJitter = ClockJitterStrategy.EagerDeadlines (seed = 17UL, probability = 0.0001, maxOvershootTicks = 0L)
-}
-```
-
-With that jitter, and at thread-scheduler seed 3 (`PctSeed = Some 3UL`), the program now exits with code 1, because the clock jumped to or past the `Thread.Sleep 100` deadline before the mailbox had finished processing the messages.
-This failure is deterministic and repeatable!
-(By contrast, with the same jitter but at thread-scheduler seed 1, the program exits with code 0; and at thread-scheduler seed 3 with no jitter, it also exits with code 0.)
+See the appendix for how to reproduce these examples.
 
 ### `Async.AwaitTask` cancellation
 
@@ -269,7 +82,108 @@ But there are actually three possible outcomes:
 * The client starts waiting, then the shutdown happens, then the server checks the shutdown and decides not to reply. Then the client is never cancelled, and the program hangs forever.
 
 PawPrint's default simulated machine has only one CPU, so for this one I used `{ KernelConfig.Default with ProcessorCount = 4 }`.
-With that configuration, thread-scheduler seed 1 exits with code 0, seed 2 exits with code 1, and seed 143 raises a "Guest deadlocked" error indicating the `clientTask.Wait ()` line.
+With that configuration, thread-scheduler seed 1 exits with code 0, seed 2 exits with code 1, and seed 143 raises a "Guest deadlocked" error identifying the `clientTask.Wait ()` line (see the next example).
+
+### Deadlock detection
+
+[`MailboxProcessor`](https://fsharp.github.io/fsharp-core-docs/reference/fsharp-control-fsharpmailboxprocessor-1.html) is a lightweight implementation of the [actor model](https://en.wikipedia.org/wiki/Actor_model) in FSharp.Core, but it's got one particular sharp edge: if a mailbox body throws, then the mailbox dies, and you only learn about this if you've hooked something up to the mailbox's `Error` channel.
+
+Here's a program which deterministically hangs on CoreCLR.
+
+```fsharp
+type Message =
+    | Add of int
+    | Get of AsyncReplyChannel<int>
+
+[<EntryPoint>]
+let main _ =
+    let agent =
+        MailboxProcessor.Start (fun inbox ->
+            let rec loop total =
+                async {
+                    match! inbox.Receive () with
+                    | Add n ->
+                        if n < 0 then
+                            failwith "negative numbers not supported"
+                        return! loop (total + n)
+                    | Get reply ->
+                        reply.Reply total
+                        return! loop total
+                }
+
+            loop 0
+        )
+
+    agent.Post (Add 1)
+    agent.Post (Add -1)
+    agent.Post (Add 2)
+    printfn "Total: %d" (agent.PostAndReply Get)
+    0
+```
+
+If you run it with PawPrint, instead of hanging, it reports "Guest deadlocked during execution":
+
+```
+Guest deadlocked during execution. Stuck: thread 0 (BlockedOnWaitHandle (WaitHandleId 4, None,
+  Alertable)) in System.Private.CoreLib.WaitHandle.WaitOneCore at IL offset 8, called 4 frames out from
+  FSharp.Core.ResultCell`1.TryWaitForResultSynchronously at IL offset 55
+  (F:\1\s\src\fsharp\src\FSharp.Core\async.fs:1063); thread 2
+  (BlockedOnWaitHandle (WaitHandleId 2, None, Alertable)) in System.Private.CoreLib.WaitHandle.WaitOneCore
+  at IL offset 8
+```
+
+Obviously this particular one is deterministic on CoreCLR too, but PawPrint doesn't even hang: it just identifies the problem.
+
+### Time as a synchronisation primitive
+
+[Time is not a synchronisation primitive](https://xeiaso.net/blog/nosleep/)!
+It's almost never correct to wait for some time to pass in the hope that this has caused some other part of the system to enter some state.
+At work we have a joke that [Jenkins](https://www.jenkins.io/) is an adversarial thread scheduler, because tests fail much more frequently in CI vs locally if they're trying to take dependencies on the passage of time happening in specific coordinated ways across the program.
+
+Here's a flaky test:
+
+```fsharp
+open System.Threading
+
+[<EntryPoint>]
+let main _ =
+    let total = ref 0
+
+    let agent =
+        MailboxProcessor.Start (fun inbox ->
+            let rec loop () =
+                async {
+                    let! n = inbox.Receive ()
+                    total.Value <- total.Value + n
+                    return! loop ()
+                }
+
+            loop ()
+        )
+
+    agent.Post 1
+    agent.Post 2
+
+    // Give the agent time to process the messages.
+    Thread.Sleep 100
+
+    if total.Value = 3 then 0 else 1
+```
+
+On my machine, CoreCLR returned `0` 50 times in a row.
+
+Under PawPrint's default configuration (where the virtual clock only advances when instructions are executed, plus skipping forward to the next timer when every thread is blocked), it also passed 200 seeds.
+But you can tell PawPrint to jitter the clock, jumping forward onto outstanding deadlines at random:
+
+```fsharp
+{ KernelConfig.Default with
+    ClockJitter = ClockJitterStrategy.EagerDeadlines (seed = 17UL, probability = 0.0001, maxOvershootTicks = 0L)
+}
+```
+
+With that jitter, and at thread-scheduler seed 3 (`PctSeed = Some 3UL`), the program now exits with code 1, because the clock jumped to or past the `Thread.Sleep 100` deadline before the mailbox had finished processing the messages.
+This failure is deterministic and repeatable!
+(By contrast, with the same jitter but at thread-scheduler seed 1, the program exits with code 0; and at thread-scheduler seed 3 with no jitter, it also exits with code 0.)
 
 ### `printfn` is not thread-safe
 
@@ -373,6 +287,13 @@ crit: Program[0]
          at System.Private.CoreLib.Thread.StartCallback at IL offset 13
 ```
 
+### Other examples
+
+By the way, if you haven't played [Deadlock Empire](https://deadlockempire.github.io/), you should!
+It's a little game which has you playing the role of the thread scheduler trying to break small buggy programs.
+Some scenarios inspired by Deadlock Empire are [concretely tested](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/TestConcurrencyBugs.fs#L359) in PawPrint's tests, to prove that PawPrint can find the bug.
+Here's [a C# example which requires the passage of time](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/JoinTimeoutIgnored.cs) to find; here's [a classic lost-update bug](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/LostUpdate.cs).
+
 ## Nondeterminism which is controlled
 
 *Everything.* (It's a bug if not.) For example:
@@ -395,7 +316,64 @@ Things which you can't control because they are completely unimplemented:
 
 Notably, there are some things you might feel like you should be able to control, but the design of .NET doesn't let you.
 For example, we don't give you an out-of-the-box way to "pretend that there was a hash collision" to explore the behaviour of an algorithm in that particular pathological case, because `GetHashCode` is deterministic (once the .NET runtime has obtained some entropy on startup, anyway) and PawPrint faithfully executes deterministic code.
-PawPrint won't let you skip the hard work of manufacturing a genuine hash collision, though I guess you could use PawPrint as a debugger and manually reach into the runtime's state, editing the local variable registers to pretend that the calls had the outputs you wanted, if you really must.
+PawPrint won't let you skip the hard work of manufacturing a genuine hash collision, though I guess you could use PawPrint as a debugger and manually reach into the runtime's state, editing the local variable registers to pretend that the calls had the outputs you wanted.
+
+## Overall design
+
+*This section is a recap from [the announcement in June]({{< ref "2026-06-04-announcing-woofware-pawprint" >}}), when the project was much less complete.*
+
+Design goals are correctness, replayability, and being a foundation on which to build further tools.
+Explicit non-goals include speed, which is good because PawPrint is very slow.
+
+PawPrint is built to enable time-travel debugging and perfect control over history.
+To that end, it maintains an extremely rich internal model of the IL machine.
+Everything is provenance-tracked; every pointer [knows what object/field/method/whatever it's pointing to](https://github.com/WoofWare/WoofWare.PawPrint/blob/11f0fe7cc39dda210038b4b13b5002fb59c61fed/WoofWare.PawPrint/NativeIntSource.fs#L340), and [every pointer into raw bytes knows](https://github.com/WoofWare/WoofWare.PawPrint/blob/11f0fe7cc39dda210038b4b13b5002fb59c61fed/WoofWare.PawPrint/ManagedPointerSource.fs#L595) whether it's e.g. "a projection of object Foo into raw bytes" vs "just a bunch of bytes the user gave me".
+All [arithmetic results know](https://github.com/WoofWare/WoofWare.PawPrint/blob/11f0fe7cc39dda210038b4b13b5002fb59c61fed/WoofWare.PawPrint/CliNumericType.fs#L73) whether they are "a sum of raw integers" or "a difference of pointers within the same array" or whatever.
+
+The internal data structures are almost entirely [persistent](https://en.wikipedia.org/wiki/Persistent_data_structure).
+.NET's poor support for persistent data structures is one of the main reasons PawPrint is very slow - so much allocation! - but the decision to ban mutation made a whole load of problems simply go away.
+For example, the performance optimisation "run the program [up to a certain point](https://github.com/WoofWare/WoofWare.PawPrint/blob/a24d779ef419d2df546c2ce99cf4fce74404279b/WoofWare.PawPrint/Program.fs#L501), and then [explore schedules from there](https://github.com/WoofWare/WoofWare.PawPrint/blob/a24d779ef419d2df546c2ce99cf4fce74404279b/WoofWare.PawPrint/Program.fs#L570)" was trivial to implement, because program state can be trivially snapshotted.
+
+The project is built in layers:
+
+* WoofWare.PosixKernel is a standalone POSIX kernel.
+* We implement the .NET Platform Abstraction Layer (e.g. the runtime's `libSystem.Native`) as a collection of pass-throughs to a WoofWare.PosixKernel instance.
+* The managed code in the [BCL](https://en.wikipedia.org/wiki/Standard_Libraries_(CLI)#Base_Class_Library) calls into `libSystem.Native` from managed IL, and is generally emulated exactly as if it were library code (rather than being somehow baked into PawPrint), though there [are places](https://github.com/dotnet/runtime/blob/6d574553e558082e62acb45eec182efb57f44762/src/libraries/System.Private.CoreLib/src/System/Numerics/Vector.cs#L26) where we blur into what a rudimentary JIT might do, because the shipped IL won't execute correctly. (This was an early bug in PawPrint on the way to `Console.WriteLine`, where PawPrint went into an infinite recursion because that's what the IL said should happen! The BCL assumed a JIT would replace the looping implementation with a terminating one.)
+
+## What it can do
+
+It's been able to do the following for a while:
+
+* Multithreading, `Task.Run`, `Async.RunSynchronously`. This was the whole point of the project!
+* Low-level synchronisation primitives like [`Monitor`](https://github.com/WoofWare/WoofWare.PawPrint/blob/24c6fdb3c7d50a94cfed329a216b1fba89d13155/WoofWare.PawPrint.Test/sourcesPure/MonitorWaitReentrant.cs#L33).
+* IO with files and the console. Much of `System.IO` works, using the in-memory simulated kernel you get from WoofWare.PosixKernel.
+
+There's also a rudimentary [debugger](https://github.com/WoofWare/WoofWare.PawPrint/blob/7e04be0e0e6e4c9760a7c92f2d6d9e0aedcff4f3/WoofWare.PawPrint.App/Program.fs#L20) which you can use to perform time-travel debugging, though it's not published to NuGet.
+
+But the most interesting features are new since June!
+
+* Networking. Here's a simulated [ASP.NET client](https://github.com/WoofWare/WoofWare.PawPrint/blob/24c6fdb3c7d50a94cfed329a216b1fba89d13155/WoofWare.PawPrint.Test/sourcesAspNet/AspNetTwoProcessClient.cs) and [server](https://github.com/WoofWare/WoofWare.PawPrint/blob/24c6fdb3c7d50a94cfed329a216b1fba89d13155/WoofWare.PawPrint.Test/sourcesAspNet/AspNetTwoProcessServer.cs), [running as two processes on one simulated machine](https://github.com/WoofWare/WoofWare.PawPrint/blob/24c6fdb3c7d50a94cfed329a216b1fba89d13155/WoofWare.PawPrint.Test/TestAspNetTwoProcess.fs#L255). This is extremely slow at the moment, though it has improved a little: I believe that that integration test currently takes something like 5mins.
+* Dynamic code generation. FakeItEasy, Moq, NSubstitute all work except in increasingly contrived scenarios; the emitted IL just gets interpreted like any other IL.
+* Reflection. System.Text.Json and Newtonsoft.Json both work.
+* .NET 11's runtime async.
+
+Just to check, I ran [Fantomas](https://github.com/fsprojects/fantomas) under PawPrint.
+It was very slow (last time I ran it, it was ten minutes to check that a short four-line file was formatted), but it worked!
+
+## What it can't do
+
+If you go looking, you will certainly find there are parts of the standard library which bottom out in native code that I haven't yet implemented.
+You may even find that these cases are *common*; do let me know if you hit any, and I can prioritise them.
+I haven't yet designed a system which lets you work around the absence yourself, because all the options seem quite bad.
+In a similar vein, P/Invoke into user libraries isn't yet supported.
+
+I know of no standard .NET test runners which PawPrint can yet execute out of the box, so I expect you'll have to host PawPrint inside a unit test if you want `dotnet test` to work - you probably can't just point PawPrint at a test executable.
+For example, NUnit refuses to run single-file applications (which PawPrint currently models).
+Theoretically TUnit might work, but they don't support tests which are static members on a class, which is idiomatically how I would write tests in F#, so I haven't tried it.
+
+PawPrint is not fast.
+Currently a basic `printfn "%A" 3` is about 15s, although that is a deceptively complex program and a large amount of it is waste while creating the `Console.Out` object.
+(I expect the main use-case of PawPrint is to sweep across seeds to find specific behaviours of a program; it's much faster to sweep across N seeds than to run PawPrint N times, because PawPrint can reuse a bunch of work.)
 
 ## How thread exploration works
 
@@ -422,7 +400,7 @@ If we end up with a bunch of threads competing with "interesting" operations, th
 
 I'm sure it's possible to do better than this algorithm - it's very naive! - but it's been extremely effective in my testing, so I haven't put any further effort into it.
 
-## Cost of the project
+## How it was built
 
 In the beforetimes (that is, early 2025), I spent months of my spare time on this.
 LLMs were totally unable to write the code when I started, so I wrote the overall architecture and the first IL interpretations entirely by hand, getting as far as a basic object model and a tiny fragment of the BCL.
@@ -432,12 +410,8 @@ Gradually the LLMs became better, and there was a time when Gemini 2.5 Pro was t
 Then LLMs got actually good, and in the subsequent years I spent at least tens of thousands of API-pricing-equivalent dollars of Claude and GPT models.
 (It might even have been hundreds of thousands of dollars, but Claude Code makes it pretty hard to know.)
 `Console.WriteLine("Hello, world")` was [achieved by](https://github.com/WoofWare/WoofWare.PawPrint/pull/622) Claude Opus 4.7 in May 2026.
-A reasonably idiomatic ASP.NET server and client communicating with reflective JSON across a simulated network was [achieved by](https://github.com/WoofWare/WoofWare.PawPrint/pull/1846) Claude Opus 5.5 in October 2026.
-
-## The use of LLMs
-
-Once the models became usable to write code, I drove them pretty hard to get to "Hello, world" and then to a reasonably complete ASP.NET server, and PawPrint now qualifies as fully vibe-coded.
-I wanted the project to be completed within my lifetime, and there was simply no way that would happen without either commissioning a decently-sized software consultancy for a year or handing over the reins to the LLMs.
+By the release of Claude Opus 5.5, I had pretty much handed over the reins completely, and Opus 5.5 [achieved](https://github.com/WoofWare/WoofWare.PawPrint/pull/1846) a reasonably idiomatic ASP.NET server and client communicating with reflective JSON across a simulated network in October 2026.
+(I wanted the project to be completed within my lifetime, and there was simply no way that would happen without either commissioning a decently-sized software consultancy for a year or giving the whole thing to LLMs.)
 
 This project is particularly LLM-suited because there is a reference implementation (CoreCLR itself, [its own bugs](https://github.com/dotnet/runtime/issues/137460) notwithstanding) and a spec (ECMA-335).
 I ship [thousands of tests](https://github.com/WoofWare/WoofWare.PawPrint/tree/7e04be0e0e6e4c9760a7c92f2d6d9e0aedcff4f3/WoofWare.PawPrint.Test/sourcesPure) that automatically run specific programs under .NET 10, .NET 11, and PawPrint, to check that they have the same output; these are mostly C# because it's a little "closer to the metal" so it makes it easier to isolate specific runtime behaviours, but there are nontrivial F# programs there too.
@@ -729,4 +703,41 @@ let main argv =
         }
     |> pumpStartup
 ```
+
+## Appendix: reproducing the examples
+
+The seeds I quote are for WoofWare.PawPrint version 0.11.519, running with `KernelConfig.Default` (in particular, with an empty environment: the harness at the end of this post copies your environment variables into the guest, so you'll need to undo that to reproduce these seeds) except where I say otherwise.
+A seed only means anything in the context of a specific compiled program (including the exact versions of FSharp.Core and the .NET runtime, which are part of the guest), so if you want to reproduce them, you need to build the same program as I did.
+I used SDK 10.0.403, pinned with a `global.json`:
+
+```json
+{
+  "sdk": {
+    "version": "10.0.403",
+    "rollForward": "disable"
+  }
+}
+```
+
+and a project file which pins everything that ends up in the guest, published with `dotnet publish --configuration Release --runtime linux-x64 --self-contained`:
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" Version="10.1.403" />
+  </ItemGroup>
+</Project>
+```
+
+Note that the fastest way to sweep for seeds with particular properties is to use [`Program.runToFirstFork`](https://github.com/WoofWare/WoofWare.PawPrint/blob/f6d89c4b66025ddaa096669b8abbf9f7d9557422/WoofWare.PawPrint/Program.fs#L501) to reuse the prefix of execution before there are any scheduling decisions to make; that's how I got these seeds.
 
