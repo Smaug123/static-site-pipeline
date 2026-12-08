@@ -181,7 +181,7 @@ But you can tell PawPrint to jitter the clock, jumping forward onto outstanding 
 }
 ```
 
-With that jitter, and at thread-scheduler seed 3 (`PctSeed = Some 3UL`), the program now exits with code 1, because the clock jumped to or past the `Thread.Sleep 100` deadline before the mailbox had finished processing the messages.
+With that jitter, and seeding the thread-scheduler with seed 3 (`PctSeed = Some 3UL`), the program now exits with code 1, because the clock jumped to or past the `Thread.Sleep 100` deadline before the mailbox had finished processing the messages.
 This failure is deterministic and repeatable!
 (By contrast, with the same jitter but at thread-scheduler seed 1, the program exits with code 0; and at thread-scheduler seed 3 with no jitter, it also exits with code 0.)
 
@@ -232,7 +232,7 @@ module Messages =
     let welcomeProperty : string = Config.MyProperty + ", world"
 ```
 
-And here's a program which uses it from two threads (it's a separate project with a `ProjectReference` to `Lib`; both projects are pinned as above, except that `Lib` has no `OutputType`):
+And here's a program which uses it from two threads (it's a separate project with a `ProjectReference` to `Lib`; both projects are pinned as described in the appendix, except that `Lib` has no `OutputType`):
 
 ```fsharp
 open System.Threading
@@ -289,7 +289,7 @@ crit: Program[0]
 
 ### Other examples
 
-By the way, if you haven't played [Deadlock Empire](https://deadlockempire.github.io/), you should!
+If you haven't played [Deadlock Empire](https://deadlockempire.github.io/), you should!
 It's a little game which has you playing the role of the thread scheduler trying to break small buggy programs.
 Some scenarios inspired by Deadlock Empire are [concretely tested](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/TestConcurrencyBugs.fs#L359) in PawPrint's tests, to prove that PawPrint can find the bug.
 Here's [a C# example which requires the passage of time](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/JoinTimeoutIgnored.cs) to find; here's [a classic lost-update bug](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/sourcesConcurrencyBugs/LostUpdate.cs).
@@ -323,7 +323,7 @@ PawPrint won't let you skip the hard work of manufacturing a genuine hash collis
 *This section is a recap from [the announcement in June]({{< ref "2026-06-04-announcing-woofware-pawprint" >}}), when the project was much less complete.*
 
 Design goals are correctness, replayability, and being a foundation on which to build further tools.
-Explicit non-goals include speed, which is good because PawPrint is very slow.
+Explicit non-goals include speed.
 
 PawPrint is built to enable time-travel debugging and perfect control over history.
 To that end, it maintains an extremely rich internal model of the IL machine.
@@ -503,7 +503,7 @@ The tests [demonstrate](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96a
 * [Expose the bytes of the DLL](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/TestFSharpPureCases.fs#L105) as a stream.
 * [Run the program](https://github.com/WoofWare/WoofWare.PawPrint/blob/2c96aca355f4c283dd1dee71bca71abb95d13e7a/WoofWare.PawPrint.Test/TestFSharpPureCases.fs#L115).
 
-Stop reading here unless you want detailed instructions for how to get started: that's the rest of the post.
+Stop reading here unless you want detailed instructions for how to get started, and to reproduce the examples above: that's the rest of the post.
 Happy Christmas!
 
 ### Detailed instructions
@@ -706,7 +706,7 @@ let main argv =
 
 ## Appendix: reproducing the examples
 
-The seeds I quote are for WoofWare.PawPrint version 0.11.519, running with `KernelConfig.Default` (in particular, with an empty environment: the harness at the end of this post copies your environment variables into the guest, so you'll need to undo that to reproduce these seeds) except where I say otherwise.
+The seeds I quote are for WoofWare.PawPrint version 0.11.519, running with `KernelConfig.Default` (in particular, with an empty environment: the harness in the detailed instructions above copies your environment variables into the guest, so you'll need to undo that to reproduce these seeds) except where I say otherwise.
 A seed only means anything in the context of a specific compiled program (including the exact versions of FSharp.Core and the .NET runtime, which are part of the guest), so if you want to reproduce them, you need to build the same program as I did.
 I used SDK 10.0.403, pinned with a `global.json`:
 
