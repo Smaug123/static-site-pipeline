@@ -58,8 +58,13 @@
           cp -r . "$out/dist"
         '';
       };
+    # The site as it is at publishUntil, an ISO 8601 time with its offset, such as
+    # "2026-12-11T00:00:00Z": posts dated after it are left out. It's an input, rather than the time
+    # the build runs, so that the same inputs always build the same site, and a scheduled post is
+    # published by moving it on.
     mkWebsite = {
       pkgs,
+      publishUntil,
       buildSystem ? pkgs.stdenv.buildPlatform.system,
       extraContent ? extra-content,
       imagesPackage ? images.packages.${buildSystem}.default,
@@ -72,6 +77,10 @@
         },
     }: let
       buildPkgs = pkgs.buildPackages or pkgs;
+      checkedPublishUntil =
+        if builtins.match "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})" publishUntil != null
+        then publishUntil
+        else throw "mkWebsite: publishUntil must be an ISO 8601 time with its offset, such as 2026-12-11T00:00:00Z, not ${builtins.toJSON publishUntil}";
       buildHugo = scripts.lib.createShellScript buildPkgs "hugo" ./docker/hugo/build.sh;
       websiteBuilder = scripts.lib.createShellScript buildPkgs "all" ./build/all.sh;
       imageLinker = scripts.lib.createShellScript buildPkgs "link-images" ./build/link-images.sh;
@@ -90,7 +99,7 @@
         ];
 
         buildPhase = ''
-          ${websiteBuilder}/run.sh "${pdfsPackage}" "${imagesPackage}" "${ankiDecksPackage}" "${buildHugo}" "${katexParts}" "${extraContent}"
+          ${websiteBuilder}/run.sh "${pdfsPackage}" "${imagesPackage}" "${ankiDecksPackage}" "${buildHugo}" "${katexParts}" "${extraContent}" "${checkedPublishUntil}"
           ${imageLinker}/run.sh output "${imageOriginals}"
         '';
 
@@ -107,7 +116,13 @@
     flake-utils.lib.eachDefaultSystem (system: let
       pkgs = nixpkgs.legacyPackages.${system};
       buildPkgs = pkgs.buildPackages or pkgs;
-      website = mkWebsite {inherit pkgs;};
+      # This flake's own build publishes what was due by its commit.
+      website = mkWebsite {
+        inherit pkgs;
+        publishUntil = let
+          d = self.lastModifiedDate;
+        in "${builtins.substring 0 4 d}-${builtins.substring 4 2 d}-${builtins.substring 6 2 d}T${builtins.substring 8 2 d}:${builtins.substring 10 2 d}:${builtins.substring 12 2 d}Z";
+      };
     in {
       packages = flake-utils.lib.flattenTree {
         default = website;
