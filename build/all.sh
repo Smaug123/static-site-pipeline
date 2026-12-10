@@ -6,6 +6,7 @@ ankiDecks=$3
 buildHugo=$4
 katex=$5
 extraContent=$6
+publishUntil=$7
 
 echo "Linking PDFs: $PDF_FOLDER/pdf-targets.txt"
 while IFS= read -r texfile || [[ -n $r ]]; do
@@ -52,4 +53,4 @@ while IFS= read -r file_to_copy; do
   cp "$extraContent/$sourcefile" "$destfile"
 done <"$extraContent/map.txt"
 
-/bin/sh "${buildHugo}/run.sh" . ./output
+/bin/sh "${buildHugo}/run.sh" . ./output "$publishUntil"
