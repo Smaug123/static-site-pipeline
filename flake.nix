@@ -113,6 +113,11 @@
         default = website;
       };
       checks = {
+        publication-cutoff = import ./checks/publication-cutoff.nix {
+          inherit pkgs;
+          buildHugo = scripts.lib.createShellScript buildPkgs "hugo" ./docker/hugo/build.sh;
+        };
+
         fmt-check = pkgs.stdenvNoCC.mkDerivation {
           name = "fmt-check";
           src = ./.;
